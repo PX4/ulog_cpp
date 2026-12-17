@@ -5,6 +5,7 @@
 
 #include "messages.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -14,6 +15,37 @@
   if ((size) < (min_required)) throw ParsingException("message too short")
 
 namespace ulog_cpp {
+
+namespace {
+int parseArrayLength(std::string_view str)
+{
+  // Decimal digits only. No message is larger than kMaxSizeBytes, so no array is longer
+  if (str.empty() || str.length() > 5) {
+    throw ParsingException("Invalid array length");
+  }
+  int length = 0;
+  for (const char c : str) {
+    if (c < '0' || c > '9') {
+      throw ParsingException("Invalid array length");
+    }
+    length = (length * 10) + (c - '0');
+  }
+  if (length > Field::kMaxSizeBytes) {
+    throw ParsingException("Invalid array length");
+  }
+  return length;
+}
+
+void checkFieldSize(const std::string& name, int element_size, int array_length)
+{
+  // A field is part of a message, so it cannot be larger than one
+  const int64_t size =
+      static_cast<int64_t>(element_size) * ((array_length == -1) ? 1 : array_length);
+  if (size > Field::kMaxSizeBytes) {
+    throw ParsingException("Field too large: " + name);
+  }
+}
+}  // namespace
 
 FileHeader::FileHeader(const ulog_file_header_s& header, const ulog_message_flag_bits_s& flag_bits)
     : _header(header), _flag_bits(flag_bits)
@@ -99,7 +131,8 @@ Field::Field(const char* str, int len)
     if (key_array[key_array.length() - 1] != ']') {
       throw ParsingException("Invalid key format (missing ])");
     }
-    _array_length = std::stoi(std::string(key_array.substr(bracket + 1)));
+    _array_length =
+        parseArrayLength(key_array.substr(bracket + 1, key_array.length() - bracket - 2));
   }
   auto it_basic = kBasicTypes.find(type_name);
   if (it_basic != kBasicTypes.end()) {
@@ -111,16 +144,18 @@ Field::Field(const char* str, int len)
 }
 
 void Field::resolveDefinition(
-    const std::map<std::string, std::shared_ptr<MessageFormat>>& existing_formats, int offset)
+    const std::map<std::string, std::shared_ptr<MessageFormat>>& existing_formats, int offset,
+    int depth)
 {
   // if this is already resolved, do nothing
   if (definitionResolved()) {
     return;
   }
 
-  _offset_in_message_bytes = offset;
   // if this is a basic type, we are done
   if (_type.type != Field::BasicType::NESTED) {
+    checkFieldSize(_name, _type.size, _array_length);
+    _offset_in_message_bytes = offset;
     return;
   }
 
@@ -128,10 +163,14 @@ void Field::resolveDefinition(
   if (it == existing_formats.end()) {
     throw ParsingException("Message format not found: " + _type.name);
   }
+  // recursively resolve nested type. This throws if the nested type is invalid, so only store
+  // the result afterwards
+  it->second->resolveDefinition(existing_formats, depth + 1);
+  const int nested_size = it->second->sizeBytes();
+  checkFieldSize(_name, nested_size, _array_length);
+  _type.size = nested_size;
   _type.nested_message = it->second;
-  // recursively resolve nested type
-  _type.nested_message->resolveDefinition(existing_formats);
-  _type.size = _type.nested_message->sizeBytes();
+  _offset_in_message_bytes = offset;
 }
 
 void Field::resolveDefinition(int offset)
@@ -143,6 +182,7 @@ void Field::resolveDefinition(int offset)
   if (_type.type == Field::BasicType::NESTED) {
     throw ParsingException("Nested type not resolved");
   }
+  checkFieldSize(_name, _type.size, _array_length);
   _offset_in_message_bytes = offset;
 }
 
@@ -278,11 +318,18 @@ Value::NativeTypeVariant Value::asNativeTypeVariant() const
         return deserializeVector<bool>(_backing_ref_begin, _backing_ref_end,
                                        _field_ref.offsetInMessage(), _field_ref.arrayLength());
       case Field::BasicType::CHAR: {
-        auto string_start_iterator = _backing_ref_begin + _field_ref.offsetInMessage();
-        if (_backing_ref_end - string_start_iterator < _field_ref.arrayLength()) {
+        const int string_offset = _field_ref.offsetInMessage();
+        const int max_length = _field_ref.arrayLength();
+        if (string_offset < 0 || max_length < 0 ||
+            _backing_ref_end - _backing_ref_begin <
+                static_cast<int64_t>(string_offset) + max_length) {
           throw AccessException("Decoding fault, memory too short");
         }
-        const int string_length = strnlen(&(*string_start_iterator), _field_ref.arrayLength());
+        if (max_length == 0) {
+          return std::string();
+        }
+        auto string_start_iterator = _backing_ref_begin + string_offset;
+        const int string_length = strnlen(&(*string_start_iterator), max_length);
         return std::string(string_start_iterator, string_start_iterator + string_length);
       }
 
@@ -302,8 +349,12 @@ Value Value::operator[](const Field& field) const
   if (!_field_ref.definitionResolved()) {
     throw AccessException("Cannot access field of unresolved type");
   }
-  const int submessage_offset = _field_ref.offsetInMessage() +
-                                ((_array_index >= 0) ? _field_ref.type().size * _array_index : 0);
+  const int64_t submessage_offset =
+      _field_ref.offsetInMessage() +
+      ((_array_index >= 0) ? static_cast<int64_t>(_field_ref.type().size) * _array_index : 0);
+  if (submessage_offset < 0 || _backing_ref_end - _backing_ref_begin < submessage_offset) {
+    throw AccessException("Decoding fault, memory too short");
+  }
 
   return Value(field, _backing_ref_begin + submessage_offset, _backing_ref_end);
 }
@@ -423,9 +474,10 @@ MessageFormat::MessageFormat(std::string name, const std::vector<Field>& fields)
 
 int MessageFormat::sizeBytes() const
 {
+  // Go by the list and not the map: the map has only one of the fields that share a name
   int size = 0;
-  for (const auto& it : _fields) {
-    size += it.second->sizeBytes();
+  for (const auto& field : _fields_ordered) {
+    size += field->sizeBytes();
   }
   return size;
 }
@@ -444,15 +496,32 @@ int MessageFormat::minWireSizeBytes() const
 }
 
 void MessageFormat::resolveDefinition(
-    const std::map<std::string, std::shared_ptr<MessageFormat>>& existing_formats) const
+    const std::map<std::string, std::shared_ptr<MessageFormat>>& existing_formats, int depth) const
 {
+  // This bounds the recursion, and it is also where a circular definition ends
+  if (depth > kMaxNestingDepth) {
+    throw ParsingException("Message format nested too deeply: " + _name);
+  }
+
   int offset = 0;
+  int nesting_depth = 0;
   for (const auto& current_field : _fields_ordered) {
     if (!current_field->definitionResolved()) {
-      current_field->resolveDefinition(existing_formats, offset);
+      current_field->resolveDefinition(existing_formats, offset, depth);
     }
     offset += current_field->sizeBytes();
+    if (offset > Field::kMaxSizeBytes) {
+      throw ParsingException("Message format too large: " + _name);
+    }
+    if (current_field->type().type == Field::BasicType::NESTED) {
+      // The nested format can have been resolved earlier, without going through here
+      nesting_depth = std::max(nesting_depth, current_field->nestedFormat()->_nesting_depth + 1);
+      if (nesting_depth > kMaxNestingDepth) {
+        throw ParsingException("Message format nested too deeply: " + _name);
+      }
+    }
   }
+  _nesting_depth = nesting_depth;
 }
 
 void MessageFormat::serialize(const DataWriteCB& writer) const

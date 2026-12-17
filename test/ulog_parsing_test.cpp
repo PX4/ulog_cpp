@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstring>
 #include <filesystem>
+#include <string>
 #include <ulog_cpp/data_container.hpp>
 #include <ulog_cpp/reader.hpp>
 #include <ulog_cpp/simple_writer.hpp>
@@ -673,6 +675,279 @@ TEST_CASE("ULog parsing - simple writer")
     CHECK_EQ(gt.cpuload, sample["cpuload"].as<float>());
     CHECK_EQ(gt.counter, sample["counter"].as<int8_t>());
   }
+}
+
+namespace {
+std::vector<uint8_t> rawMessage(char type, const std::string& payload)
+{
+  std::vector<uint8_t> message;
+  const uint16_t size = payload.size();
+  message.push_back(size & 0xff);
+  message.push_back(size >> 8);
+  message.push_back(static_cast<uint8_t>(type));
+  message.insert(message.end(), payload.begin(), payload.end());
+  return message;
+}
+
+std::string rawAddLogged(uint16_t msg_id, const std::string& name)
+{
+  std::string payload(3, '\0');
+  payload[1] = static_cast<char>(msg_id & 0xff);
+  payload[2] = static_cast<char>(msg_id >> 8);
+  return payload + name;
+}
+
+std::string rawInfo(const std::string& key, const std::string& value)
+{
+  return std::string(1, static_cast<char>(key.size())) + key + value;
+}
+
+// File header and flag bits, followed by the given messages
+std::vector<uint8_t> rawLog(const std::vector<std::vector<uint8_t>>& messages,
+                            uint64_t appended_offset = 0)
+{
+  std::vector<uint8_t> log{'U', 'L', 'o', 'g', 0x01, 0x12, 0x35, 0x01};
+  log.resize(16);
+  std::string flag_bits(40, '\0');
+  if (appended_offset != 0) {
+    flag_bits[8] = 1;
+    memcpy(flag_bits.data() + 16, &appended_offset, sizeof(appended_offset));
+  }
+  const auto flag_bits_message = rawMessage('B', flag_bits);
+  log.insert(log.end(), flag_bits_message.begin(), flag_bits_message.end());
+  for (const auto& message : messages) {
+    log.insert(log.end(), message.begin(), message.end());
+  }
+  return log;
+}
+
+std::string rawData(uint16_t msg_id, const std::string& payload)
+{
+  std::string data(2, '\0');
+  data[0] = static_cast<char>(msg_id & 0xff);
+  data[1] = static_cast<char>(msg_id >> 8);
+  return data + payload;
+}
+
+// The reader must never let an exception out. By default everything is passed in one chunk,
+// otherwise the file header and flag bits are, and the rest in chunks of the given size
+std::shared_ptr<ulog_cpp::DataContainer> readLog(const std::vector<uint8_t>& log,
+                                                 int chunk_size = 0)
+{
+  auto data_container =
+      std::make_shared<ulog_cpp::DataContainer>(ulog_cpp::DataContainer::StorageConfig::FullLog);
+  ulog_cpp::Reader reader{data_container};
+  const int log_size = static_cast<int>(log.size());
+  int offset = 0;
+  int next_chunk_size = log_size;
+  if (chunk_size > 0) {
+    next_chunk_size =
+        sizeof(ulog_cpp::ulog_file_header_s) + sizeof(ulog_cpp::ulog_message_flag_bits_s);
+  }
+  while (offset < log_size) {
+    next_chunk_size = std::min(next_chunk_size, log_size - offset);
+    REQUIRE_NOTHROW(reader.readChunk(log.data() + offset, next_chunk_size));
+    offset += next_chunk_size;
+    next_chunk_size = chunk_size;
+  }
+  return data_container;
+}
+}  // namespace
+
+TEST_CASE("ULog parsing - invalid array lengths are rejected")
+{
+  for (const std::string length : {"abc", "", "-5", "99999999999", "65536", "4abc", "+4", "\t4"}) {
+    CAPTURE(length);
+    const auto data_container =
+        readLog(rawLog({rawMessage('F', "msg:uint64_t timestamp;uint8_t[" + length + "] x;"),
+                        rawMessage('A', rawAddLogged(0, "msg"))}));
+    CHECK(data_container->messageFormats().empty());
+    CHECK_FALSE(data_container->parsingErrors().empty());
+
+    const auto info_container =
+        readLog(rawLog({rawMessage('I', rawInfo("char[" + length + "] key", "value"))}));
+    CHECK(info_container->messageInfo().empty());
+    CHECK_FALSE(info_container->parsingErrors().empty());
+  }
+}
+
+TEST_CASE("ULog parsing - array length limits")
+{
+  // 65535 is the longest array that could ever be in a message
+  const auto data_container = readLog(rawLog({rawMessage('I', rawInfo("char[65535] key", "value")),
+                                              rawMessage('I', rawInfo("char[0] empty", "")),
+                                              rawMessage('I', rawInfo("char[5] five", "value"))}));
+  REQUIRE_EQ(data_container->messageInfo().size(), 3);
+  CHECK_EQ(data_container->messageInfo().at("key").field().arrayLength(), 65535);
+  CHECK_THROWS_AS(data_container->messageInfo().at("key").value().as<std::string>(),
+                  ulog_cpp::AccessException);
+  CHECK_EQ(data_container->messageInfo().at("empty").value().as<std::string>(), "");
+  CHECK_EQ(data_container->messageInfo().at("five").value().as<std::string>(), "value");
+}
+
+TEST_CASE("ULog parsing - message formats that are too large are rejected")
+{
+  SUBCASE("field larger than a message")
+  {
+    // 8 * 65535 does not fit into a message
+    const auto data_container = readLog(rawLog(
+        {rawMessage('F', "msg:uint64_t[65535] x;"), rawMessage('A', rawAddLogged(0, "msg"))}));
+    CHECK_FALSE(data_container->isHeaderComplete());
+    CHECK_FALSE(data_container->parsingErrors().empty());
+  }
+  SUBCASE("fields that add up to more than a message")
+  {
+    const auto data_container = readLog(rawLog({rawMessage('F', "msg:uint8_t[65535] x;uint8_t y;"),
+                                                rawMessage('A', rawAddLogged(0, "msg"))}));
+    CHECK_FALSE(data_container->isHeaderComplete());
+  }
+  SUBCASE("nested array")
+  {
+    // 65535 * 65535 overflows a 32 bit integer
+    const auto data_container = readLog(
+        rawLog({rawMessage('F', "inner:uint8_t[65535] x;"), rawMessage('F', "msg:inner[65535] y;"),
+                rawMessage('A', rawAddLogged(0, "msg"))}));
+    CHECK_FALSE(data_container->isHeaderComplete());
+  }
+  SUBCASE("nested array in an info message")
+  {
+    const auto data_container =
+        readLog(rawLog({rawMessage('F', "inner:uint8_t[65535] x;"),
+                        rawMessage('I', rawInfo("inner[65535] key", "value"))}));
+    CHECK_FALSE(data_container->isHeaderComplete());
+  }
+  SUBCASE("largest valid format")
+  {
+    const auto data_container = readLog(rawLog(
+        {rawMessage('F', "msg:uint8_t[65535] x;"), rawMessage('A', rawAddLogged(0, "msg"))}));
+    CHECK(data_container->isHeaderComplete());
+    CHECK(data_container->parsingErrors().empty());
+    CHECK_EQ(data_container->messageFormats().at("msg")->sizeBytes(), 65535);
+  }
+}
+
+TEST_CASE("ULog parsing - nested message formats")
+{
+  SUBCASE("circular")
+  {
+    const auto data_container =
+        readLog(rawLog({rawMessage('F', "a:b x;uint8_t y;"), rawMessage('F', "b:a x;uint8_t z;"),
+                        rawMessage('A', rawAddLogged(0, "a"))}));
+    CHECK_FALSE(data_container->isHeaderComplete());
+    CHECK_FALSE(data_container->parsingErrors().empty());
+  }
+  SUBCASE("self reference")
+  {
+    const auto data_container = readLog(
+        rawLog({rawMessage('F', "a:a x;uint8_t y;"), rawMessage('A', rawAddLogged(0, "a"))}));
+    CHECK_FALSE(data_container->isHeaderComplete());
+  }
+  // f0 contains f1, which contains f2, and so on. The formats are resolved in the order of their
+  // names: the outermost one first, or with reversed names the innermost one first
+  const auto chain = [](int length, bool reversed_names = false) {
+    const auto name = [&](int i) {
+      const std::string number = std::to_string(1'000'000 + (reversed_names ? length - i : i));
+      return "f" + number;
+    };
+    std::vector<std::vector<uint8_t>> messages;
+    messages.reserve(length + 2);
+    for (int i = 0; i < length; ++i) {
+      messages.push_back(rawMessage('F', name(i) + ":" + name(i + 1) + " x;"));
+    }
+    messages.push_back(rawMessage('F', name(length) + ":uint8_t x;"));
+    messages.push_back(rawMessage('A', rawAddLogged(0, name(0))));
+    return messages;
+  };
+  for (const bool reversed_names : {false, true}) {
+    CAPTURE(reversed_names);
+    SUBCASE("nested too deeply")
+    {
+      // One recursion level per format, this must not overflow the stack
+      const auto data_container = readLog(rawLog(chain(200'000, reversed_names)));
+      CHECK_FALSE(data_container->isHeaderComplete());
+      CHECK_FALSE(data_container->parsingErrors().empty());
+    }
+    SUBCASE("nested just over the limit")
+    {
+      const auto data_container =
+          readLog(rawLog(chain(ulog_cpp::MessageFormat::kMaxNestingDepth + 1, reversed_names)));
+      CHECK_FALSE(data_container->isHeaderComplete());
+    }
+    SUBCASE("nested up to the limit")
+    {
+      const auto data_container =
+          readLog(rawLog(chain(ulog_cpp::MessageFormat::kMaxNestingDepth, reversed_names)));
+      CHECK(data_container->isHeaderComplete());
+      CHECK(data_container->parsingErrors().empty());
+      CHECK_EQ(data_container->subscriptionsByMessageId().at(0)->format()->sizeBytes(), 1);
+    }
+  }
+}
+
+TEST_CASE("ULog parsing - size of a format with duplicate field names")
+{
+  const auto data_container =
+      readLog(rawLog({rawMessage('F', "msg:uint8_t x;uint64_t[64] x;uint64_t y;"),
+                      rawMessage('A', rawAddLogged(0, "msg"))}));
+  REQUIRE(data_container->isHeaderComplete());
+  // All fields count, also the ones that are not found by name
+  const auto format = data_container->messageFormats().at("msg");
+  CHECK_EQ(format->sizeBytes(), 1 + (8 * 64) + 8);
+  CHECK_EQ(format->minWireSizeBytes(), format->sizeBytes());
+}
+
+TEST_CASE("ULog parsing - bool values other than 0 and 1")
+{
+  const auto data_container = readLog(rawLog(
+      {rawMessage('F', "msg:uint64_t timestamp;bool b;bool[3] ba;"),
+       rawMessage('A', rawAddLogged(0, "msg")),
+       rawMessage('D', rawData(0, std::string(8, '\0') + std::string("\x02\x00\x01\xff", 4)))}));
+  REQUIRE(data_container->isHeaderComplete());
+  const auto subscription = data_container->subscription("msg");
+  REQUIRE_EQ(subscription->size(), 1);
+  const auto sample = *subscription->begin();
+  CHECK_EQ(sample["b"].as<bool>(), true);
+  CHECK_EQ(sample["b"].as<int>(), 1);
+  CHECK_EQ(sample["ba"].as<std::vector<bool>>(), std::vector<bool>{false, true, true});
+}
+
+TEST_CASE("ULog parsing - many corrupt messages in one chunk")
+{
+  // Each of these is rejected (wrong sync magic) and starts a recovery
+  std::vector<std::vector<uint8_t>> messages{rawMessage('F', "msg:uint64_t timestamp;"),
+                                             rawMessage('A', rawAddLogged(0, "msg"))};
+  messages.insert(messages.end(), 200'000, rawMessage('S', std::string(8, '\0')));
+  const auto data_container = readLog(rawLog(messages));
+  CHECK(data_container->isHeaderComplete());
+  CHECK_FALSE(data_container->parsingErrors().empty());
+}
+
+TEST_CASE("ULog parsing - unresolved format before appended data")
+{
+  // The header is completed by reaching the appended data offset here
+  const auto format = rawMessage('F', "msg:missing x;");
+  const auto log = rawLog({format, rawMessage('A', rawAddLogged(0, "msg"))},
+                          sizeof(ulog_cpp::ulog_file_header_s) +
+                              sizeof(ulog_cpp::ulog_message_flag_bits_s) + format.size());
+  const auto data_container = readLog(log);
+  CHECK_FALSE(data_container->isHeaderComplete());
+  CHECK_FALSE(data_container->parsingErrors().empty());
+}
+
+TEST_CASE("ULog parsing - recovery with a subscription to an unresolved format")
+{
+  // The first subscription ends the header, which fails, and the second one is added. The
+  // corrupt message then starts a recovery, which looks at the data messages of a format that
+  // has no size
+  const auto data_message = rawMessage('D', rawData(0, "12345678"));
+  const auto logging_message = rawMessage('L', std::string(20, 'x'));
+  const auto data_container = readLog(
+      rawLog({rawMessage('F', "msg:missing x;uint8_t y;"), rawMessage('A', rawAddLogged(0, "msg")),
+              rawMessage('A', rawAddLogged(0, "msg")), rawMessage('S', std::string(8, '\0')),
+              data_message, data_message, data_message, logging_message, logging_message}),
+      7);
+  CHECK_FALSE(data_container->isHeaderComplete());
+  CHECK_FALSE(data_container->parsingErrors().empty());
 }
 
 TEST_SUITE_END();

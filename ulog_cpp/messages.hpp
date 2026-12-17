@@ -125,6 +125,11 @@ class Field {
    */
   static const std::map<std::string, TypeAttributes> kBasicTypes;
 
+  /**
+   * @brief Largest size of a field or a message format: a ULog message stores its size in 16 bits.
+   */
+  static constexpr int kMaxSizeBytes = 0xffff;
+
   Field() = default;
 
   /**
@@ -216,9 +221,11 @@ class Field {
    * of the next field can be computed by reading the size of the last field.
    * @param existing_formats The map of existing message formats. Used to resolve nested types.
    * @param offset The offset of the field in the message
+   * @param depth Nesting depth of the message format this field is part of
    */
   void resolveDefinition(
-      const std::map<std::string, std::shared_ptr<MessageFormat>>& existing_formats, int offset);
+      const std::map<std::string, std::shared_ptr<MessageFormat>>& existing_formats, int offset,
+      int depth = 0);
 
   /**
    * Resolve this field's definition, knowing that it will for sure not be of nested type.
@@ -429,9 +436,13 @@ class Value {
   {
     T v;
     const int total_offset = offset + (array_offset * sizeof(T));
-    if (backing_start > backing_end ||
+    if (total_offset < 0 || backing_start > backing_end ||
         backing_end - backing_start < static_cast<int64_t>(sizeof(v)) + total_offset) {
       throw AccessException("Unexpected data type size");
+    }
+    if constexpr (std::is_same_v<T, bool>) {
+      // Any non-zero byte is true. Copying a byte other than 0 or 1 into a bool is undefined
+      return *(backing_start + total_offset) != 0;
     }
     // GCC 14.2 raises an error here when building with -fsanitize=address
 #if defined(__GNUC__) && (__GNUC__ >= 14)
@@ -452,6 +463,9 @@ class Value {
                                           const std::vector<uint8_t>::const_iterator& backing_end,
                                           int offset, int size)
   {
+    if (size < 0) {
+      throw AccessException("Invalid array length");
+    }
     std::vector<T> res;
     res.resize(size);
     for (int i = 0; i < size; i++) {
@@ -525,6 +539,11 @@ class MessageInfo {
 class MessageFormat {
  public:
   /**
+   * @brief How deep message formats can be nested. PX4 topics nest two or three deep.
+   */
+  static constexpr int kMaxNestingDepth = 32;
+
+  /**
    * Construct a messsage format from a raw message. This is used when parsing the header.
    * @param msg the raw message
    */
@@ -580,9 +599,11 @@ class MessageFormat {
    * Recursively tries to resolve the MessageFormat with the help of a map of all known, existing
    * message formats. This is used to resolve nested fields, at the end of parsing the header.
    * @param existing_formats
+   * @param depth Nesting depth of this format, 0 for a format that is not nested in another
    */
   void resolveDefinition(
-      const std::map<std::string, std::shared_ptr<MessageFormat>>& existing_formats) const;
+      const std::map<std::string, std::shared_ptr<MessageFormat>>& existing_formats,
+      int depth = 0) const;
 
   /**
    * Returns the total size of this MessageFormat in bytes. This is only valid once the
@@ -644,7 +665,8 @@ class MessageFormat {
   std::map<std::string, std::shared_ptr<Field>>
       _fields;  /// < map of fields, keyed by name, same fields as in the list
   std::vector<std::shared_ptr<Field>>
-      _fields_ordered;  /// < list of fields, in-order, same fields as in the map
+      _fields_ordered;            /// < list of fields, in-order, same fields as in the map
+  mutable int _nesting_depth{0};  /// < levels of nested formats below this one, once resolved
 };
 
 using Parameter = MessageInfo;
