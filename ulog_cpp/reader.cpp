@@ -104,6 +104,19 @@ void Reader::readChunk(const uint8_t* data, int length)
 
 void Reader::readMessages(const uint8_t* data, int length)
 {
+  // A chunk can contain any number of corrupt messages, so this is a loop and not a recursion
+  while (length > 0) {
+    if (!_need_recovery) {
+      parseMessages(data, length);
+    }
+    if (_need_recovery && !tryToRecover(data, length)) {
+      break;
+    }
+  }
+}
+
+void Reader::parseMessages(const uint8_t*& data, int& length)
+{
   static constexpr int kULogHeaderLength = static_cast<int>(sizeof(ulog_message_header_s));
 
   while (length > 0 && !_need_recovery) {
@@ -202,13 +215,9 @@ void Reader::readMessages(const uint8_t* data, int length)
       }
     }
   }
-
-  if (_need_recovery) {
-    tryToRecover(data, length);
-  }
 }
 
-void Reader::tryToRecover(const uint8_t* data, int length)
+bool Reader::tryToRecover(const uint8_t*& data, int& length)
 {
   // Try to find a valid message in 'data' by moving data into the partial buffer and search for a
   // message
@@ -221,8 +230,8 @@ void Reader::tryToRecover(const uint8_t* data, int length)
     if (_partial_message_buffer_length >= static_cast<int>(sizeof(ulog_message_header_s))) {
       bool found = false;
       int index = 0;
-      // If the partial buffer was already full, skip the first index, otherwise we risk infinite
-      // recursion
+      // If the partial buffer was already full, skip the first index, otherwise we risk an
+      // infinite loop
       if (num_append == 0) {
         index = 1;
       }
@@ -256,8 +265,14 @@ void Reader::tryToRecover(const uint8_t* data, int length)
                      _partial_message_buffer + index + sizeof(ulog_message_header_s),
                      sizeof(candidate_msg_id));
               const auto candidate_payload_size = static_cast<uint16_t>(header->msg_size - 2);
-              candidate_valid = _data_handler_interface->isValidDataMessage(candidate_msg_id,
-                                                                            candidate_payload_size);
+              try {
+                candidate_valid = _data_handler_interface->isValidDataMessage(
+                    candidate_msg_id, candidate_payload_size);
+              } catch (const ParsingException& exception) {
+                // E.g. the format of this subscription could not be resolved
+                DBG_PRINTF("%i: parser exception: %s\n", _total_num_read, exception.what());
+                candidate_valid = false;
+              }
             }
           }
           if (candidate_valid) {
@@ -275,18 +290,16 @@ void Reader::tryToRecover(const uint8_t* data, int length)
       }
 
       if (found) {
-        DBG_PRINTF(
-            "%i: recovered, recursive call (index = %i, length = %i, partial buf len = %i)\n",
-            _total_num_read, index, length, _partial_message_buffer_length);
+        DBG_PRINTF("%i: recovered (index = %i, length = %i, partial buf len = %i)\n",
+                   _total_num_read, index, length, _partial_message_buffer_length);
         _need_recovery = false;
-        readMessages(data, length);
-
-        return;
+        return true;
       }
       DBG_PRINTF("%i: no valid msg found (length = %i, partial buf len = %i)\n", _total_num_read,
                  length, _partial_message_buffer_length);
     }
   }
+  return false;
 }
 
 void Reader::startAppendedData()
@@ -298,7 +311,12 @@ void Reader::startAppendedData()
   if (_state == State::ReadHeader) {
     // Appended data contains messages of the Data section
     _state = State::ReadData;
-    _data_handler_interface->headerComplete();
+    try {
+      _data_handler_interface->headerComplete();
+    } catch (const ParsingException& exception) {
+      DBG_PRINTF("%i: parser exception: %s\n", _total_num_read, exception.what());
+      corruptionDetected();
+    }
   }
 }
 

@@ -37,8 +37,9 @@ class Reader {
   int readFlagBits(const uint8_t* data, int length);
   void corruptionDetected();
   int appendToPartialBuffer(const uint8_t* data, int length);
-  void tryToRecover(const uint8_t* data, int length);
+  bool tryToRecover(const uint8_t*& data, int& length);
   void readMessages(const uint8_t* data, int length);
+  void parseMessages(const uint8_t*& data, int& length);
   void startAppendedData();
 
   void readHeaderMessage(const uint8_t* message);
